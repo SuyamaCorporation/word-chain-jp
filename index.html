@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>しりとり vs CPU</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="./dict.js" defer></script>
+</head>
+<body class="bg-emerald-50 min-h-screen p-4">
+<main class="max-w-3xl mx-auto">
+  <h1 class="text-2xl font-bold mb-2">しりとり vs CPU</h1>
+  <p class="text-sm text-slate-600 mb-4">ひらがな入力で CPU と対戦。「ん」で終わったら負け。</p>
+
+  <section class="bg-white rounded-lg shadow p-4 mb-4">
+    <div class="flex flex-wrap gap-2 items-center mb-3">
+      <label class="text-sm">制限時間:
+        <select id="timeSel" class="border rounded px-2 py-1 text-sm">
+          <option value="10">10 秒</option>
+          <option value="20" selected>20 秒</option>
+          <option value="30">30 秒</option>
+        </select>
+      </label>
+      <button id="newBtn" class="px-3 py-1 bg-emerald-600 text-white rounded text-sm">新しい対戦</button>
+      <div class="ml-auto text-sm">辞書: <span id="dictCount" class="font-mono font-bold">-</span> 語</div>
+    </div>
+
+    <div class="flex gap-4 text-sm mb-3 items-center">
+      <div>次の頭文字: <span id="nextHead" class="font-bold text-2xl text-emerald-700">-</span></div>
+      <div>残り時間: <span id="timer" class="font-mono font-bold text-xl">-</span> 秒</div>
+      <div>連続成立: <span id="streak" class="font-mono font-bold">0</span></div>
+    </div>
+
+    <div class="flex gap-2 mb-2">
+      <input id="wordInput" type="text" placeholder="ひらがなで入力" autocomplete="off"
+        class="border rounded px-3 py-2 text-base flex-1" inputmode="kana" />
+      <button id="submitBtn" class="px-4 py-2 bg-blue-600 text-white rounded text-sm">送信</button>
+    </div>
+    <div id="msg" class="text-sm min-h-[1.25rem]"></div>
+    <div id="status" class="text-sm font-bold mt-1"></div>
+  </section>
+
+  <section class="bg-white rounded-lg shadow p-4 mb-4">
+    <h2 class="font-bold mb-2">対戦履歴</h2>
+    <ol id="log" class="text-sm space-y-1 max-h-64 overflow-y-auto"></ol>
+  </section>
+
+  <section class="bg-white rounded-lg shadow p-4 mb-4">
+    <div class="flex justify-between items-center mb-2">
+      <h2 class="font-bold">自分が使った単語</h2>
+      <button id="clearUsedBtn" class="px-2 py-1 bg-rose-500 text-white rounded text-xs">履歴消去</button>
+    </div>
+    <div id="myWords" class="text-sm flex flex-wrap gap-1"></div>
+  </section>
+
+  <section class="bg-white rounded-lg shadow p-4">
+    <h2 class="font-bold mb-2">お気に入り（最大 30 件）</h2>
+    <div id="favs" class="text-sm flex flex-wrap gap-1"></div>
+    <p class="text-xs text-slate-500 mt-2">単語の右の ☆ をクリックでお気に入り登録</p>
+  </section>
+
+  <p class="text-xs text-slate-500 mt-4">商標・固有名詞ゼロ・全件ローカル処理・賭博要素なし</p>
+</main>
+
+<script>
+"use strict";
+// 辞書は dict.js で window.DICT_RAW = [...] として読み込まれる
+const STORE = {
+  myWords: 'shiritori_my_v1',
+  favs: 'shiritori_fav_v1',
+  bestStreak: 'shiritori_best_v1',
+};
+
+let DICT = [];            // 正規化済みひらがな配列（重複/「ん」終止排除済み）
+let DICT_BY_HEAD = {};    // 頭文字 → 単語配列
+let usedThisGame = new Set();
+let myWords = JSON.parse(localStorage.getItem(STORE.myWords) || '[]');
+let favs = JSON.parse(localStorage.getItem(STORE.favs) || '[]');
+let bestStreak = parseInt(localStorage.getItem(STORE.bestStreak) || '0', 10);
+
+let state = {
+  nextHead: 'あ',
+  streak: 0,
+  timeLimit: 20,
+  remain: 20,
+  timerId: null,
+  finished: false,
+  history: [], // {who:'P'|'C', word}
+};
+
+const $ = (id) => document.getElementById(id);
+
+// 小書きカナ → 大書き化（拗音処理: 末尾が「ょ/ゃ/ゅ」等なら 1 つ前を頭にする等）
+const SMALL_MAP = {
+  'ぁ':'あ','ぃ':'い','ぅ':'う','ぇ':'え','ぉ':'お',
+  'ゃ':'や','ゅ':'ゆ','ょ':'よ','っ':'つ','ゎ':'わ',
+};
+// 濁音清音同視（末尾正規化: が→か, ぱ→は, etc.）
+const DAKU_MAP = {
+  'が':'か','ぎ':'き','ぐ':'く','げ':'け','ご':'こ',
+  'ざ':'さ','じ':'し','ず':'す','ぜ':'せ','ぞ':'そ',
+  'だ':'た','ぢ':'ち','づ':'つ','で':'て','ど':'と',
+  'ば':'は','び':'ひ','ぶ':'ふ','べ':'へ','ぼ':'ほ',
+  'ぱ':'は','ぴ':'ひ','ぷ':'ふ','ぺ':'へ','ぽ':'ほ',
+  'ゔ':'う',
+};
+// 末尾長音「ー」→ 1 つ前の母音
+const VOWEL_OF = {
+  'あ':'あ','い':'い','う':'う','え':'え','お':'お',
+  'か':'あ','き':'い','く':'う','け':'え','こ':'お',
+  'さ':'あ','し':'い','す':'う','せ':'え','そ':'お',
+  'た':'あ','ち':'い','つ':'う','て':'え','と':'お',
+  'な':'あ','に':'い','ぬ':'う','ね':'え','の':'お',
+  'は':'あ','ひ':'い','ふ':'う','へ':'え','ほ':'お',
+  'ま':'あ','み':'い','む':'う','め':'え','も':'お',
+  'や':'あ','ゆ':'う','よ':'お',
+  'ら':'あ','り':'い','る':'う','れ':'え','ろ':'お',
+  'わ':'あ','を':'お',
+};
+
+function isHiraganaOnly(s) {
+  return /^[ぁ-ゖー]+$/.test(s);
+}
+
+// 末尾文字を「次の頭文字」に変換
+function lastCharForNext(word) {
+  if (!word) return '';
+  let ch = word[word.length-1];
+  if (ch === 'ー') {
+    // 1 つ前の母音
+    if (word.length < 2) return '';
+    const prev = word[word.length-2];
+    ch = VOWEL_OF[prev] || prev;
+  }
+  if (SMALL_MAP[ch]) ch = SMALL_MAP[ch]; // 「ょ」→「よ」等（拗音前ではなく拗音文字を大書き化）
+  // しりとりの慣例「拗音は 1 つ前の文字を採用」を実装するため拗音判定を別途行う
+  return ch;
+}
+
+// 拗音終止の場合、1 つ前の文字を頭にする（仕様の優先解釈）
+function lastHeadAdjusted(word) {
+  if (!word) return '';
+  const last = word[word.length-1];
+  if (['ゃ','ゅ','ょ'].includes(last) && word.length >= 2) {
+    // 「きょ」→「よ」を採用（要件: 拗音「ょ」→ 拗音前文字 = 「き」とも解釈可能）
+    // 要件文「拗音『ょ』→ 拗音前文字」に従い「き」を採用
+    return normalizeHead(word[word.length-2]);
+  }
+  return normalizeHead(lastCharForNext(word));
+}
+
+function normalizeHead(ch) {
+  if (!ch) return '';
+  if (DAKU_MAP[ch]) ch = DAKU_MAP[ch];
+  if (SMALL_MAP[ch]) ch = SMALL_MAP[ch];
+  return ch;
+}
+
+function buildDict() {
+  const seen = new Set();
+  const arr = [];
+  for (const w of (window.DICT_RAW || [])) {
+    if (!w || typeof w !== 'string') continue;
+    if (!isHiraganaOnly(w)) continue;
+    if (w.length < 2) continue;
+    if (w[w.length-1] === 'ん') continue; // 「ん」終止語は辞書から除外
+    if (seen.has(w)) continue;
+    seen.add(w);
+    arr.push(w);
+  }
+  DICT = arr;
+  DICT_BY_HEAD = {};
+  for (const w of DICT) {
+    const h = normalizeHead(w[0]);
+    (DICT_BY_HEAD[h] = DICT_BY_HEAD[h] || []).push(w);
+  }
+  $('dictCount').textContent = DICT.length.toLocaleString();
+}
+
+function pickStartHead() {
+  // CPU が答えやすい頭から選ぶ
+  const heads = Object.keys(DICT_BY_HEAD).filter(h => (DICT_BY_HEAD[h] || []).length >= 5);
+  if (!heads.length) return 'あ';
+  return heads[Math.floor(Math.random() * heads.length)];
+}
+
+function newGame() {
+  state.timeLimit = parseInt($('timeSel').value, 10);
+  state.remain = state.timeLimit;
+  state.streak = 0;
+  state.finished = false;
+  state.history = [];
+  usedThisGame = new Set();
+  state.nextHead = pickStartHead();
+  $('nextHead').textContent = state.nextHead;
+  $('streak').textContent = '0';
+  $('msg').textContent = '';
+  $('status').textContent = '';
+  $('wordInput').value = '';
+  $('wordInput').disabled = false;
+  $('submitBtn').disabled = false;
+  $('wordInput').focus();
+  startTimer();
+  renderLog();
+}
+
+function startTimer() {
+  if (state.timerId) clearInterval(state.timerId);
+  state.remain = state.timeLimit;
+  $('timer').textContent = state.remain.toFixed(0);
+  state.timerId = setInterval(() => {
+    state.remain -= 0.1;
+    if (state.remain <= 0) {
+      state.remain = 0;
+      $('timer').textContent = '0';
+      gameOver('時間切れ。あなたの負け。');
+      return;
+    }
+    $('timer').textContent = state.remain.toFixed(1);
+  }, 100);
+}
+
+function stopTimer() {
+  if (state.timerId) { clearInterval(state.timerId); state.timerId = null; }
+}
+
+function submitWord() {
+  if (state.finished) return;
+  const raw = $('wordInput').value.trim();
+  if (!raw) return;
+  // 入力検証
+  if (!isHiraganaOnly(raw)) { showMsg('ひらがなのみ入力してください', 'red'); return; }
+  if (raw.length < 2) { showMsg('2 文字以上の単語を入力してください', 'red'); return; }
+  const head = normalizeHead(raw[0]);
+  if (head !== state.nextHead) {
+    showMsg(`頭文字は「${state.nextHead}」です（入力: ${head}）`, 'red');
+    return;
+  }
+  if (usedThisGame.has(raw)) { showMsg('既に出た単語です', 'red'); return; }
+  // 辞書にあるかは緩めに判定: 辞書になくても「ひらがな + ルール OK」なら受理（ユーザ語彙の幅）
+  // ただし辞書にあると CPU の重複判定で確実に避けられる
+  if (raw[raw.length-1] === 'ん') {
+    pushHistory('P', raw);
+    usedThisGame.add(raw);
+    gameOver('「ん」で終わりました。あなたの負け。');
+    return;
+  }
+  // 受理
+  pushHistory('P', raw);
+  usedThisGame.add(raw);
+  state.streak++;
+  $('streak').textContent = state.streak;
+  if (state.streak > bestStreak) {
+    bestStreak = state.streak;
+    localStorage.setItem(STORE.bestStreak, String(bestStreak));
+  }
+  // 自分が使った単語に登録
+  if (!myWords.includes(raw)) {
+    myWords.unshift(raw);
+    myWords = myWords.slice(0, 200);
+    localStorage.setItem(STORE.myWords, JSON.stringify(myWords));
+    renderMyWords();
+  }
+  // 次の頭文字決定
+  state.nextHead = lastHeadAdjusted(raw);
+  $('nextHead').textContent = state.nextHead;
+  $('wordInput').value = '';
+  showMsg('OK！CPU 考え中…', 'green');
+  stopTimer();
+  setTimeout(cpuTurn, 600);
+}
+
+function cpuTurn() {
+  if (state.finished) return;
+  const head = state.nextHead;
+  const candidates = (DICT_BY_HEAD[head] || []).filter(w => !usedThisGame.has(w));
+  if (!candidates.length) {
+    gameOver(`CPU は「${head}」で始まる単語が出せません。あなたの勝ち！`);
+    return;
+  }
+  // ランダムに 1 つ選ぶ（次の頭文字の候補数が多い手を優先する簡易戦略）
+  candidates.sort((a, b) => {
+    const ha = lastHeadAdjusted(a), hb = lastHeadAdjusted(b);
+    const na = (DICT_BY_HEAD[ha] || []).length;
+    const nb = (DICT_BY_HEAD[hb] || []).length;
+    return nb - na;
+  });
+  // 上位 10 件からランダム
+  const top = candidates.slice(0, Math.min(10, candidates.length));
+  const pick = top[Math.floor(Math.random() * top.length)];
+  pushHistory('C', pick);
+  usedThisGame.add(pick);
+  // CPU 辞書には「ん」終止なしなので負けない
+  state.nextHead = lastHeadAdjusted(pick);
+  $('nextHead').textContent = state.nextHead;
+  showMsg(`CPU: 「${pick}」`, 'blue');
+  startTimer();
+  $('wordInput').focus();
+}
+
+function pushHistory(who, word) {
+  state.history.push({ who, word });
+  renderLog();
+}
+
+function renderLog() {
+  const ol = $('log');
+  if (!state.history.length) { ol.innerHTML = '<li class="text-slate-400">単語が出るとここに記録されます</li>'; return; }
+  ol.innerHTML = state.history.map((h, i) => {
+    const tag = h.who === 'P' ? '<span class="text-emerald-700 font-bold">あなた</span>' : '<span class="text-blue-700 font-bold">CPU</span>';
+    return `<li class="border-b pb-1 flex items-center justify-between">
+      <span>${i+1}. ${tag}: <span class="font-mono">${h.word}</span></span>
+      <button data-w="${h.word}" class="fav-btn text-yellow-500 text-lg" title="お気に入り">☆</button>
+    </li>`;
+  }).join('');
+  document.querySelectorAll('.fav-btn').forEach(b => {
+    b.addEventListener('click', () => addFav(b.dataset.w));
+  });
+}
+
+function renderMyWords() {
+  const el = $('myWords');
+  if (!myWords.length) { el.innerHTML = '<span class="text-slate-400">まだなし</span>'; return; }
+  el.innerHTML = myWords.map(w => `<span class="px-2 py-1 bg-emerald-100 rounded text-xs">${w}</span>`).join('');
+}
+
+function renderFavs() {
+  const el = $('favs');
+  if (!favs.length) { el.innerHTML = '<span class="text-slate-400">まだなし</span>'; return; }
+  el.innerHTML = favs.map(w => `<span class="px-2 py-1 bg-yellow-100 rounded text-xs">${w} <button data-w="${w}" class="unfav-btn text-rose-500 ml-1">×</button></span>`).join('');
+  document.querySelectorAll('.unfav-btn').forEach(b => {
+    b.addEventListener('click', () => {
+      favs = favs.filter(x => x !== b.dataset.w);
+      localStorage.setItem(STORE.favs, JSON.stringify(favs));
+      renderFavs();
+    });
+  });
+}
+
+function addFav(w) {
+  if (favs.includes(w)) return;
+  favs.unshift(w);
+  favs = favs.slice(0, 30);
+  localStorage.setItem(STORE.favs, JSON.stringify(favs));
+  renderFavs();
+}
+
+function showMsg(s, color) {
+  const el = $('msg');
+  el.textContent = s;
+  el.style.color = color === 'red' ? '#dc2626' : color === 'green' ? '#059669' : color === 'blue' ? '#2563eb' : '#475569';
+}
+
+function gameOver(msg) {
+  state.finished = true;
+  stopTimer();
+  $('status').textContent = msg + ` 連続成立: ${state.streak} / ベスト: ${bestStreak}`;
+  $('wordInput').disabled = true;
+  $('submitBtn').disabled = true;
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  // dict.js は defer で読み込まれているが、念のため readyState を考慮
+  function start() {
+    buildDict();
+    if (DICT.length === 0) {
+      $('dictCount').textContent = '読み込み失敗';
+      $('status').textContent = '辞書が読み込めませんでした';
+      return;
+    }
+    renderMyWords();
+    renderFavs();
+    newGame();
+  }
+  if (window.DICT_RAW) start();
+  else window.addEventListener('load', start);
+
+  $('newBtn').addEventListener('click', newGame);
+  $('submitBtn').addEventListener('click', submitWord);
+  $('wordInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); submitWord(); }
+  });
+  $('clearUsedBtn').addEventListener('click', () => {
+    if (confirm('自分が使った単語履歴を消去しますか？（お気に入りは残る）')) {
+      myWords = []; localStorage.removeItem(STORE.myWords); renderMyWords();
+    }
+  });
+});
+</script>
+</body>
+</html>
